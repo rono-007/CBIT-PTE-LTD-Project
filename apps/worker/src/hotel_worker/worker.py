@@ -7,13 +7,14 @@ import uuid
 from typing import Optional
 
 from hotel_core.allocator import allocate_arrivals, is_room_valid_for_booking
-from hotel_core.clock import CLEANER_COUNT, REPAIR_TECH_COUNT, hotel_minutes_between
+from hotel_core.clock import CLEANER_COUNT, REPAIR_TECH_COUNT, format_hotel_hhmm, hotel_minutes_between
 from hotel_core.config import Settings
 from hotel_core.db import HotelDatabase
 from hotel_core.housekeeping import select_cleaning_dispatches
 from hotel_core.messages import classify_message, compose_reply_text
 from hotel_core.notices import extract_notice_release_at
 from hotel_core.models import (
+    ALL_ROOMS,
     ActionSource,
     ActionStatus,
     ActionType,
@@ -46,6 +47,8 @@ class HotelWorker:
         self._last_rooms_poll_mono = 0.0
         self._last_exclusion_reset = time.monotonic()
         self._unknown_tried_rooms: dict[str, set[int]] = {}
+        self._missing_placements: dict[str, int] = {}
+        self._verify_placements = False
 
     def arm(self) -> None:
         """Initialize run, acquire single-worker lock, and verify local readiness."""
@@ -70,8 +73,7 @@ class HotelWorker:
         self.db.release_worker_lock(self.settings.run_id, self.worker_id)
 
     def _current_lifecycle(self) -> WorkerLifecycle:
-        snap = self.db.get_dashboard_snapshot(self.settings.run_id)
-        return snap.worker.lifecycle
+        return self.db.worker_lifecycle(self.settings.run_id, self.worker_id)
 
     def _fetch_all_bookings(self, hotel_time: str) -> tuple[list[dict[str, object]], str]:
         """Fetch all pages of /bookings (supports Azzurro page/pages and cursor pagination)."""
@@ -132,22 +134,87 @@ class HotelWorker:
 
         return all_items, ht_out
 
-    def _poll_upstream(self) -> Optional[str]:
-        """Poll status, drain event pages, refresh rooms, and hourly bookings."""
-        status_data = self.upstream.get_status()
-        hotel_time = str(status_data.get("hotel_time") or "")
-        day_started = bool(status_data.get("day_started", True))
-        day_ended = bool(status_data.get("day_ended", False))
-        official_score = status_data.get("score") or status_data.get("official_score")
-
-        self.db.update_run_status(
+    def _observe_status(self, status: dict) -> tuple[str, bool]:
+        hotel_time = str(status.get("hotel_time") or "")
+        ended = bool(
+            status.get("day_ended") or status.get("finished")
+            or (hotel_time and format_hotel_hhmm(hotel_time) >= "22:00")
+        )
+        started = bool(status.get("day_started", True))
+        if not started and not ended:
+            # A pre-start placeholder must not overwrite yesterday's high-water mark.
+            return hotel_time, False
+        rotated = self.db.update_run_status(
             self.settings.run_id,
             hotel_time=hotel_time or None,
-            day_started=day_started,
-            day_ended=day_ended,
-            official_score=official_score,
+            day_started=started,
+            day_ended=ended,
+            official_score=status.get("score") or status.get("official_score"),
+            check_new_day=True,
         )
+        if rotated:
+            self._bootstrapped = False
+            self._last_bookings_hotel_time = None
+            self._last_rooms_poll_mono = 0.0
+            self._unknown_tried_rooms.clear()
+            self._missing_placements.clear()
+            self._verify_placements = False
+        return hotel_time, started and not ended
 
+    def _check_placements(self, rooms: list[dict], hotel_time: str) -> None:
+        """Require two complete room reports before retrying an absent guest."""
+        observed = set()
+        occupants = {}
+        for row in rooms:
+            rn = int(row.get("room") or row.get("room_number") or 0)
+            bid = row.get("occupied_by") or row.get("occupant_booking_id") or row.get("booking_id")
+            if bid:
+                occupants[str(bid)] = rn
+            elif row.get("occupied") or ("occupied_by" not in row and "occupied" not in row):
+                return
+            observed.add(rn)
+        if observed != set(ALL_ROOMS):
+            return
+
+        missing = {}
+        with self.db.transaction() as conn:
+            run = self.settings.run_id
+            # Use the actual occupant when an hourly report still lists a previous room.
+            conn.executemany(
+                """UPDATE bookings SET status = 'checked_in', assigned_room = ?
+                   WHERE run_id = ? AND booking_id = ? AND status IN ('waiting','checked_in','expected')
+                   AND (assigned_room IS NOT ? OR status != 'checked_in')""",
+                [(rn, run, bid, rn) for bid, rn in occupants.items()],
+            )
+            rows = conn.execute(
+                """SELECT booking_id, assigned_room, arrival_deadline FROM bookings
+                   WHERE run_id = ? AND status IN ('waiting','checked_in')
+                   AND assigned_room IS NOT NULL AND arrival_deadline IS NOT NULL""",
+                (run,),
+            ).fetchall()
+            for bid, rn, deadline in rows:
+                if bid in occupants or hotel_minutes_between(hotel_time, deadline) <= 0:
+                    continue
+                if self._missing_placements.get(bid) != rn:
+                    missing[bid] = rn
+                    continue
+                conn.execute(
+                    """UPDATE bookings SET status = 'waiting', assigned_room = NULL
+                       WHERE run_id = ? AND booking_id = ?""",
+                    (run, bid),
+                )
+                self._unknown_tried_rooms.setdefault(bid, set()).add(rn)
+                self._last_exclusion_reset = time.monotonic()
+        self._missing_placements = missing
+        self._verify_placements = bool(missing)
+
+    def _poll_upstream(self) -> Optional[str]:
+        """Poll status, drain event pages, refresh rooms, and hourly bookings."""
+        hotel_time, active = self._observe_status(self.upstream.get_status())
+        if not active:
+            return None
+
+        rooms_list = None
         # On bootstrap, load rooms & hourly bookings BEFORE draining events
         if not self._bootstrapped:
             rooms_resp = self.upstream.get_rooms()
@@ -204,7 +271,9 @@ class HotelWorker:
 
         # Refresh rooms on new events or at least every 4 seconds while running
         now_mono = time.monotonic()
-        if self._bootstrapped and (total_new_events > 0 or now_mono - self._last_rooms_poll_mono >= 4.0):
+        if self._bootstrapped and (
+            total_new_events > 0 or self._verify_placements or now_mono - self._last_rooms_poll_mono >= 4.0
+        ):
             rooms_resp = self.upstream.get_rooms()
             rooms_list = (
                 rooms_resp.get("rooms", []) if isinstance(rooms_resp, dict) else rooms_resp
@@ -231,6 +300,8 @@ class HotelWorker:
             self.db.merge_bookings_snapshot(self.settings.run_id, bk_list, hotel_time)
             self._last_bookings_hotel_time = hotel_time
 
+        if rooms_list is not None:
+            self._check_placements(rooms_list, hotel_time)
         self._bootstrapped = True
         return hotel_time or None
 
@@ -238,20 +309,16 @@ class HotelWorker:
         """Execute one worker cycle: manual commands, poll, reconcile, and autonomous policy."""
         lifecycle = self._current_lifecycle()
 
+        if lifecycle == WorkerLifecycle.STOPPED:
+            self._stop_requested = True
+            return
         if lifecycle != WorkerLifecycle.RUNNING:
             # In ARMED state, do a lightweight status check at most every 2s to stay connected
             if time.monotonic() - self._last_poll_mono >= 2.0:
                 self._last_poll_mono = time.monotonic()
                 try:
                     st = self.upstream.get_status()
-                    ht = st.get("hotel_time")
-                    if ht:
-                        self.db.update_run_status(
-                            self.settings.run_id,
-                            hotel_time=str(ht),
-                            day_started=bool(st.get("day_started", False)),
-                            day_ended=bool(st.get("day_ended", False)),
-                        )
+                    ht, _ = self._observe_status(st)
                     self.db.update_worker_heartbeat(
                         self.settings.run_id,
                         self.worker_id,
@@ -273,7 +340,8 @@ class HotelWorker:
         try:
             hotel_time = self._poll_upstream()
             self._last_poll_mono = time.monotonic()
-            self.dispatcher.reconcile_uncertain_intents()
+            if hotel_time:
+                self.dispatcher.reconcile_uncertain_intents()
             self.db.update_worker_heartbeat(
                 self.settings.run_id,
                 self.worker_id,
@@ -282,6 +350,8 @@ class HotelWorker:
                 last_poll_at=hotel_time,
             )
         except UpstreamError as exc:
+            if exc.status_code == 410:
+                self.db.update_run_status(self.settings.run_id, day_ended=True)
             self.db.update_worker_heartbeat(
                 self.settings.run_id,
                 self.worker_id,
@@ -292,7 +362,7 @@ class HotelWorker:
             return
 
         snap = self.db.get_dashboard_snapshot(self.settings.run_id)
-        if snap.day_ended or not snap.day_started:
+        if not hotel_time or snap.day_ended or not snap.day_started or snap.worker.lifecycle != WorkerLifecycle.RUNNING:
             return
         for intent in self.db.get_pending_manual_intents(self.settings.run_id):
             self.dispatcher.dispatch_intent(intent)
@@ -340,7 +410,7 @@ class HotelWorker:
 
         # 1. Urgent safety replies first (never delayed by repair queue)
         for msg in snap.messages:
-            if msg.replied:
+            if msg.replied or msg.reply_status == "not_found":
                 continue
             cls = classify_message(msg.text)
             if not cls.is_safety_urgent:
@@ -432,125 +502,83 @@ class HotelWorker:
                     if result == ActionStatus.REJECTED:
                         self._unknown_tried_rooms.setdefault(dec.booking_id, set()).add(dec.room_number)
                     elif result == ActionStatus.CONFIRMED:
-                        self._unknown_tried_rooms.pop(dec.booking_id, None)
+                        self._verify_placements = True
 
         # If a notice has ample headroom (>50m), seat urgent waiting arrivals (<20m left) first
         if min_notice_mins is not None and min_notice_mins > 50.0:
             _process_waiting_arrivals(only_imminent=True)
             snap = self.db.get_dashboard_snapshot(self.settings.run_id)
 
-        # 2. Notice-required guest moves (shifted to top priority before deadline)
-        rooms_by_num = {r.room_number: r for r in snap.rooms}
+        # Plan each evacuation jointly using actual occupants. The hourly report
+        # can list the wrong room or omit a newly checked-in guest entirely.
         for notice in snap.notices:
             end = extract_notice_release_at(notice.original_text, notice.deadline_at)
             if end and hotel_time and hotel_minutes_between(end, hotel_time) >= 0:
                 continue
-            if notice.status == "verified":
+            if not notice.affected_rooms:
                 continue
-            updated = False
-            new_actions = []
-            handled_bookings: set[str] = set()
-            for act in notice.actions:
-                if act.action_kind == "move_guest" and not act.completed and act.booking_id:
-                    handled_bookings.add(act.booking_id)
-                    booking = next((b for b in snap.bookings if b.booking_id == act.booking_id), None)
-                    room_still_occupied = bool(
-                        booking
-                        and booking.assigned_room in notice.affected_rooms
-                        and (
-                            rooms_by_num.get(booking.assigned_room) is None
-                            or rooms_by_num[booking.assigned_room].occupied
-                        )
-                    )
-                    if booking is None or booking.assigned_room not in notice.affected_rooms or not room_still_occupied:
-                        act = act.model_copy(update={"completed": True})
-                        updated = True
-                    elif not self.db.has_active_intent(
-                        self.settings.run_id, ActionType.ASSIGN, f"move:{booking.booking_id}"
-                    ):
-                        decs = allocate_arrivals(
-                            [booking],
-                            snap.rooms,
-                            future_bookings=snap.bookings,
-                            notice_blocked_rooms=notice_blocked_rooms,
-                        )
-                        if decs:
-                            dec = decs[0]
-                            reason = f"Notice {notice.notice_id}: {dec.reason}"
-                            intent_id = self.db.record_action_intent(
-                                run_id=self.settings.run_id,
-                                action_type=ActionType.ASSIGN,
-                                source=ActionSource.AUTO,
-                                priority=3,
-                                target_key=f"move:{booking.booking_id}",
-                                payload={"booking_id": booking.booking_id, "room": dec.room_number},
-                                reason=reason,
-                                hotel_time=hotel_time,
-                            )
-                            intent = self.db.get_action_intent(self.settings.run_id, intent_id)
-                            res = self.dispatcher.dispatch_intent(intent)
-                            if res == ActionStatus.CONFIRMED:
-                                act = act.model_copy(update={"completed": True})
-                                updated = True
-                                snap = self.db.get_dashboard_snapshot(self.settings.run_id)
-                                rooms_by_num = {r.room_number: r for r in snap.rooms}
-                new_actions.append(act)
-
-            # Catch any occupant in affected_rooms not originally listed in notice.actions
-            for rn in notice.affected_rooms:
-                r = rooms_by_num.get(rn)
-                if (
-                    r
-                    and r.occupied
-                    and r.occupant_booking_id
-                    and r.occupant_booking_id not in handled_bookings
+            affected = [r for r in snap.rooms if r.room_number in notice.affected_rooms]
+            occupants = {
+                r.occupant_booking_id for r in affected
+                if r.last_observed_at and r.occupied and r.occupant_booking_id
+            }
+            if occupants:
+                if occupants.difference(b.booking_id for b in snap.bookings):
+                    self.db.fill_missing_occupants(self.settings.run_id)
+                    snap = self.db.get_dashboard_snapshot(self.settings.run_id)
+                moves = [
+                    b for b in snap.bookings
+                    if b.booking_id in occupants
                     and not self.db.has_active_intent(
-                        self.settings.run_id, ActionType.ASSIGN, f"move:{r.occupant_booking_id}"
+                        self.settings.run_id, ActionType.ASSIGN, f"move:{b.booking_id}"
                     )
-                ):
-                    booking = next(
-                        (b for b in snap.bookings if b.booking_id == r.occupant_booking_id),
-                        None,
+                ]
+                decisions = allocate_arrivals(
+                    moves, snap.rooms, future_bookings=snap.bookings,
+                    notice_blocked_rooms=notice_blocked_rooms,
+                    excluded_by_booking=self._unknown_tried_rooms,
+                )
+                for dec in decisions:
+                    intent_id = self.db.record_action_intent(
+                        run_id=self.settings.run_id,
+                        action_type=ActionType.ASSIGN,
+                        source=ActionSource.AUTO,
+                        priority=3,
+                        target_key=f"move:{dec.booking_id}",
+                        payload={"booking_id": dec.booking_id, "room": dec.room_number},
+                        reason=f"Notice {notice.notice_id}: {dec.reason}",
+                        hotel_time=hotel_time,
                     )
-                    if booking:
-                        decs = allocate_arrivals(
-                            [booking],
-                            snap.rooms,
-                            future_bookings=snap.bookings,
-                            notice_blocked_rooms=notice_blocked_rooms,
-                        )
-                        if decs:
-                            dec = decs[0]
-                            intent_id = self.db.record_action_intent(
-                                run_id=self.settings.run_id,
-                                action_type=ActionType.ASSIGN,
-                                source=ActionSource.AUTO,
-                                priority=3,
-                                target_key=f"move:{booking.booking_id}",
-                                payload={"booking_id": booking.booking_id, "room": dec.room_number},
-                                reason=f"Notice {notice.notice_id}: {dec.reason}",
-                                hotel_time=hotel_time,
-                            )
-                            intent = self.db.get_action_intent(self.settings.run_id, intent_id)
-                            self.dispatcher.dispatch_intent(intent)
-                            updated = True
+                    intent = self.db.get_action_intent(self.settings.run_id, intent_id)
+                    result = self.dispatcher.dispatch_intent(intent)
+                    if result == ActionStatus.REJECTED:
+                        self._unknown_tried_rooms.setdefault(dec.booking_id, set()).add(dec.room_number)
+                    elif result == ActionStatus.UNCERTAIN:
+                        notice_blocked_rooms.add(dec.room_number)
+                self._verify_placements = True
+                snap = self.db.get_dashboard_snapshot(self.settings.run_id)
 
-            # Verify notice only once moves are done AND required rooms are unoccupied (and clean if requested)
+            # Verify from a subsequent observation, never from optimistic POST effects.
             requires_clean = "clean" in notice.original_text.lower()
-            all_rooms_ready = all(
-                (not rooms_by_num[rn].occupied)
-                and (not requires_clean or not rooms_by_num[rn].dirty)
-                for rn in notice.affected_rooms
-                if rn in rooms_by_num
+            ready = all(
+                r.last_observed_at and not r.occupied and not r.cleaner_active
+                and (not requires_clean or not r.dirty)
+                for r in affected
             )
-            all_done = all(a.completed for a in new_actions) and all_rooms_ready
-            if updated or (all_done and not notice.unresolved_detail):
-                new_status = "verified" if all_done and not notice.unresolved_detail else notice.status
+            actions = [
+                a.model_copy(update={"completed": a.booking_id not in occupants})
+                if a.action_kind == "move_guest" else a
+                for a in notice.actions
+            ]
+            status = "acting"
+            if notice.unresolved_detail:
+                status = "needs_operator"
+            elif ready and all(a.completed for a in actions):
+                status = "verified"
+            if status != notice.status or actions != notice.actions:
                 self.db.update_notice_status(
-                    self.settings.run_id,
-                    notice.notice_id,
-                    new_status,
-                    [a.model_dump() for a in new_actions],
+                    self.settings.run_id, notice.notice_id, status,
+                    [a.model_dump() for a in actions],
                 )
 
         # Relocate any checked-in guest whose room became invalid after a booking.changed update
@@ -636,7 +664,7 @@ class HotelWorker:
         for msg in sorted(snap.messages, key=lambda message: message.deadline_at):
             if sent >= 4:
                 break
-            if msg.replied:
+            if msg.replied or msg.reply_status == "not_found":
                 continue
             if self.db.has_active_intent(self.settings.run_id, ActionType.REPLY, f"reply:{msg.message_id}"):
                 continue

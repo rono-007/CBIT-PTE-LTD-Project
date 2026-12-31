@@ -305,19 +305,30 @@ class HotelDatabase:
                     """,
                     (run_id, mode, upstream_base_url, now, now),
                 )
-            # Ensure 20 rooms exist for this run
-            existing = conn.execute(
-                "SELECT COUNT(*) AS cnt FROM rooms WHERE run_id = ?", (run_id,)
-            ).fetchone()["cnt"]
-            if existing == 0:
-                for rn in ALL_ROOMS:
-                    conn.execute(
-                        """
-                        INSERT INTO rooms (run_id, room_number, floor, room_type)
-                        VALUES (?, ?, ?, ?)
-                        """,
-                        (run_id, rn, room_floor(rn), room_type_for_number(rn).value),
-                    )
+            self._seed_rooms(conn, run_id)
+
+    @staticmethod
+    def _seed_rooms(conn: sqlite3.Connection, run_id: str) -> None:
+        conn.executemany(
+            """INSERT OR IGNORE INTO rooms (run_id, room_number, floor, room_type)
+               VALUES (?, ?, ?, ?)""",
+            [(run_id, rn, room_floor(rn), room_type_for_number(rn).value) for rn in ALL_ROOMS],
+        )
+
+    def _archive_day(self, conn: sqlite3.Connection, run_id: str, now: str) -> None:
+        """Keep the dashboard/worker lock on the configured ID while rotating all day state."""
+        archived = f"{run_id}-archive-{uuid.uuid4().hex}"
+        for table in (
+            "runs", "rooms", "bookings", "events", "messages", "repairs",
+            "cleaning_jobs", "notices", "action_intents", "decisions",
+        ):
+            conn.execute(f"UPDATE {table} SET run_id = ? WHERE run_id = ?", (archived, run_id))
+        conn.execute(
+            """INSERT INTO runs (run_id, mode, upstream_base_url, created_at, updated_at)
+               SELECT ?, mode, upstream_base_url, ?, ? FROM runs WHERE run_id = ?""",
+            (run_id, now, now, archived),
+        )
+        self._seed_rooms(conn, run_id)
 
     def acquire_worker_lock(
         self,
@@ -371,21 +382,20 @@ class HotelDatabase:
             conn.execute(
                 """
                 UPDATE worker_locks
-                SET lifecycle = ?,
-                    heartbeat_at = ?,
+                SET heartbeat_at = ?,
                     upstream_connected = ?,
                     last_poll_at = COALESCE(?, last_poll_at),
                     last_error = ?
-                WHERE run_id = ? AND worker_id = ?
+                WHERE run_id = ? AND worker_id = ? AND lifecycle = ?
                 """,
                 (
-                    lifecycle.value,
                     now,
                     1 if upstream_connected else 0,
                     last_poll_at,
                     last_error,
                     run_id,
                     worker_id,
+                    lifecycle.value,
                 ),
             )
 
@@ -400,6 +410,16 @@ class HotelDatabase:
                 """,
                 (WorkerLifecycle.STOPPED.value, now, run_id, worker_id),
             )
+
+    def worker_lifecycle(self, run_id: str, worker_id: str) -> WorkerLifecycle:
+        # The dashboard marks old heartbeats stopped. A slow request should
+        # never make the owner forget that the operator engaged it.
+        with self.readonly() as conn:
+            row = conn.execute(
+                "SELECT lifecycle FROM worker_locks WHERE run_id = ? AND worker_id = ?",
+                (run_id, worker_id),
+            ).fetchone()
+        return WorkerLifecycle(row["lifecycle"]) if row else WorkerLifecycle.STOPPED
 
     def set_worker_lifecycle_request(self, run_id: str, lifecycle: WorkerLifecycle) -> None:
         with self.transaction() as conn:
@@ -423,9 +443,27 @@ class HotelDatabase:
         day_started: Optional[bool] = None,
         day_ended: Optional[bool] = None,
         official_score: Optional[dict[str, Any]] = None,
-    ) -> None:
+        check_new_day: bool = False,
+    ) -> bool:
+        """Rotate before overwriting the saved clock. Only /status detects a new day."""
         now = _utc_now_iso()
+        rotated = False
         with self.transaction() as conn:
+            if check_new_day and hotel_time and day_started and not day_ended:
+                previous = conn.execute(
+                    """SELECT hotel_time, day_ended,
+                              (SELECT hotel_time FROM events WHERE run_id = runs.run_id
+                               ORDER BY seq DESC LIMIT 1) AS latest_event
+                       FROM runs WHERE run_id = ?""", (run_id,)
+                ).fetchone()
+                # Allow slight clock skew between endpoints. A live day after
+                # closing or a reset to morning gets an independent event cursor.
+                if previous["day_ended"] or any(
+                    clock and hotel_minutes_between(clock, hotel_time) < -2
+                    for clock in (previous["hotel_time"], previous["latest_event"])
+                ):
+                    self._archive_day(conn, run_id, now)
+                    rotated = True
             conn.execute(
                 """
                 UPDATE runs SET
@@ -445,6 +483,8 @@ class HotelDatabase:
                     run_id,
                 ),
             )
+
+        return rotated
 
     def merge_rooms_snapshot(
         self, run_id: str, rooms_payload: list[dict[str, Any]], hotel_time: str
@@ -507,6 +547,21 @@ class HotelDatabase:
                 if repair_active == 0:
                     # Do not auto-finish pending repairs unless repair_active was previously observed or finished event arrived
                     pass
+
+    def fill_missing_occupants(self, run_id: str) -> None:
+        """For forced moves preserve current capacity and first-floor access until metadata arrives."""
+        with self.transaction() as conn:
+            conn.execute(
+                """INSERT OR IGNORE INTO bookings (
+                       run_id, booking_id, guest_name, room_type, status, assigned_room,
+                       step_free, parsed_requirements_json
+                   )
+                   SELECT run_id, occupant_booking_id, 'Guest', room_type, 'checked_in',
+                          room_number, floor = 1, '{}'
+                   FROM rooms WHERE run_id = ? AND occupied = 1
+                     AND occupant_booking_id IS NOT NULL AND last_observed_at IS NOT NULL""",
+                (run_id,),
+            )
 
     def merge_bookings_snapshot(
         self, run_id: str, bookings_payload: list[dict[str, Any]], hotel_time: str
@@ -1312,6 +1367,14 @@ class HotelDatabase:
                 (run_id, action_type.value, target_key),
             ).fetchone()
             return row is not None
+
+    def mark_missing_message(self, run_id: str, message_id: str) -> None:
+        with self.transaction() as conn:
+            conn.execute(
+                """UPDATE messages SET reply_status = 'not_found'
+                   WHERE run_id = ? AND message_id = ? AND replied = 0""",
+                (run_id, message_id),
+            )
 
     def mark_message_replied(
         self, run_id: str, message_id: str, reply_text: str, reply_status: str

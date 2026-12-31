@@ -28,6 +28,8 @@ class Dispatcher:
 
     def _pre_dispatch_check(self, intent: ActionIntent) -> tuple[bool, str]:
         snap = self.db.get_dashboard_snapshot(self.run_id)
+        if snap.day_ended:
+            return False, "The hotel day has ended."
         rooms_by_num = {r.room_number: r for r in snap.rooms}
         bookings_by_id = {b.booking_id: b for b in snap.bookings}
 
@@ -228,6 +230,10 @@ class Dispatcher:
                 )
                 return ActionStatus.UNCERTAIN
 
+            if exc.status_code == 404 and intent.action_type == ActionType.REPLY:
+                self.db.mark_missing_message(self.run_id, str(intent.payload["message_id"]))
+            if exc.status_code == 410:
+                self.db.update_run_status(self.run_id, day_ended=True)
             if exc.status_code == 409 and intent.action_type == ActionType.CLEAN:
                 self._reconcile_clean_conflict(intent, str(exc))
 
