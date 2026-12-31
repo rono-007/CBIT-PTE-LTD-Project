@@ -1,0 +1,1 @@
+"""Local accelerated hotel simulator."""
