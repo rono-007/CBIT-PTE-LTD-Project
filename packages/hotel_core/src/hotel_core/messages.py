@@ -37,7 +37,9 @@ _SAFETY_PATTERNS = (
     r"\bmedical\b",
     r"\bemergency\b",
     r"\bcarbon\s*monoxide\b",
-    r"\balarm\b",
+    r"\b(?:fire|smoke|gas|carbon monoxide) alarm\b",
+    r"\b(?:door|window|lock)\b.{0,20}\b(?:won't lock|doesn't lock|cannot lock|broken lock)\b",
+    r"\b(?:slippery|trip hazard|smell gas|loose railing|someone could fall)\b",
     r"\bburning\s*(smell|odou?r|wire|socket|outlet)?\b",
     r"\bsmell(s)?\s+(like|of)\s+(burn|smoke|gas)\b",
     r"\bshort\s*circuit\b",
@@ -113,16 +115,19 @@ def _extract_fault_key(lower: str) -> tuple[str, str]:
 
 def classify_message(text: str) -> MessageClassification:
     """Classify a guest message into exact topics, escalation, safety, and repair needs."""
-    lower = (text or "").lower()
+    lower = (text or "").lower().replace("’", "'").replace("‘", "'")
     clauses = re.split(r"[.;!?]|\bbut\b|\bhowever\b|\bthough\b", lower)
 
     topics_set: set[str] = set()
     wants_refund = False
     is_safety = False
 
+    # Evaluate explicit hazards independently from routine amenity questions.
+    hazard_text = re.sub(r"\b(?:no|without) (?:smoke|fire|sparks|injuries)\b", "", lower)
+    hazard_text = re.sub(r"\b(?:fire exit|fire drill|smoke[- ]free|smoke detector battery)\b", "", hazard_text)
     # Safety check
     for pat in _SAFETY_PATTERNS:
-        if re.search(pat, lower):
+        if re.search(pat, hazard_text):
             is_safety = True
             topics_set.add("safety")
             break
@@ -144,13 +149,12 @@ def classify_message(text: str) -> MessageClassification:
             wants_refund = True
             topics_set.add("refund")
 
-    # Room problem
-    if any(re.search(pat, lower) for pat in _ROOM_PROBLEM_PATTERNS) or is_safety:
-        if any(
-            re.search(p, lower)
-            for p in _ROOM_PROBLEM_PATTERNS
-        ):
-            topics_set.add("room_problem")
+    needs_repair = any(re.search(pat, lower) for pat in _REPAIR_TRIGGER_PATTERNS)
+    if needs_repair or (
+        any(re.search(pat, lower) for pat in _ROOM_PROBLEM_PATTERNS)
+        and re.search(r"\b(dirty|stain|smell|odou?r|problem|issue|missing|cold|hot|wet|damaged)\b", lower)
+    ):
+        topics_set.add("room_problem")
 
     # Noise
     if re.search(
@@ -188,7 +192,6 @@ def classify_message(text: str) -> MessageClassification:
         topics_set.add("question")
 
     ordered_topics = [t for t in ALLOWED_TOPICS if t in topics_set]
-    needs_repair = any(re.search(pat, lower) for pat in _REPAIR_TRIGGER_PATTERNS)
     fault_key, fault_desc = _extract_fault_key(lower) if needs_repair else (None, None)
 
     return MessageClassification(

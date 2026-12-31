@@ -133,6 +133,16 @@ def parse_notice(
                 if rn // 100 == fl and rn not in affected_rooms:
                     affected_rooms.append(rn)
 
+    exceptions = set()
+    for group in re.findall(
+        r"\b(?:except(?: for)?|excluding)\s+(?:rooms?\s+)?([1-4]0[1-5](?:\s*(?:,|and|&)\s*[1-4]0[1-5])*)",
+        lower,
+    ):
+        exceptions.update(int(n) for n in re.findall(r"[1-4]0[1-5]", group))
+    affected_rooms = [rn for rn in affected_rooms if rn not in exceptions]
+    if not (is_closure_or_evac or is_move_requested):
+        affected_rooms = []
+
     if affected_rooms and is_closure_or_evac:
         for rn in sorted(affected_rooms):
             if rn // 100 not in affected_floors:
@@ -200,7 +210,10 @@ def parse_notice(
     has_pending_moves = any(a.action_kind == "move_guest" and not a.completed for a in actions)
     if unresolved:
         status = "needs_operator"
-    elif has_pending_moves:
+    elif has_pending_moves or any(
+        rn not in rooms_by_num or ("clean" in lower and rooms_by_num[rn].dirty)
+        for rn in affected_rooms
+    ):
         status = "acting"
     else:
         status = "verified"

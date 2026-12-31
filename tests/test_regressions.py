@@ -432,15 +432,12 @@ class RegressionTests(unittest.TestCase):
 
         # Verify dispatcher allows cleaning restricted room 401 when notice requests clean, and updates assign locally
         upstream = _MockUpstream()
-        upstream.next_status_data = {"hotel_time": "16:30", "day_started": True, "day_ended": False}
-        upstream.next_rooms_data = {
-            "hotel_time": "16:30",
-            "rooms": [
+        upstream.status_data = {"hotel_time": "16:30", "day_started": True, "day_ended": False}
+        upstream.rooms_data = [
                 {"room": 302, "floor": 3, "type": "single", "occupied_by": "B302", "clean": True, "cleaner_inside": False},
                 {"room": 401, "floor": 4, "type": "single", "occupied_by": None, "clean": False, "cleaner_inside": False},
                 {"room": 201, "floor": 2, "type": "single", "occupied_by": None, "clean": True, "cleaner_inside": False},
-            ],
-        }
+        ]
         disp = Dispatcher(self.db, upstream, run_id)  # type: ignore[arg-type]
         clean_id = self.db.record_action_intent(
             run_id=run_id,

@@ -37,7 +37,7 @@ def parse_booking_comment(comment: str, step_free_flag: bool = False) -> ParsedR
         return req
 
     text = comment.strip()
-    lower = text.lower()
+    lower = text.lower().replace("’", "'").replace("‑", "-")
 
     # Split into clauses on punctuation and conjunctions to handle negation locally
     clauses = re.split(r"[.;!?]|\bbut\b|\bhowever\b|\bthough\b", lower)
@@ -68,6 +68,10 @@ def parse_booking_comment(comment: str, step_free_flag: bool = False) -> ParsedR
                     if f not in req.forbidden_floors:
                         req.forbidden_floors.append(f)
                 req.notes.append(f"Max floor {fl}")
+                continue
+            if re.search(rf"\b(nothing|not)\s+below\s+{fl_expr}\b", c):
+                handled_range_floors.add(fl)
+                req.forbidden_floors = sorted(set(req.forbidden_floors).union(range(1, fl)))
                 continue
             # Strict below: "below X", "under X"
             if re.search(rf"\b(below|under)\b[^,]{{0,10}}{fl_expr}", c):
@@ -109,7 +113,15 @@ def parse_booking_comment(comment: str, step_free_flag: bool = False) -> ParsedR
                 continue
             pos_pattern = rf"\b({word}\s*floor|floor\s*{word})\b"
             if re.search(pos_pattern, c):
-                if word == "ground" and re.search(r"\b(must|need|require|only|please)\b", c):
+                if re.search(r"\b(don'?t need|do not need|no need for)\b", c):
+                    continue
+                if re.search(r"\b(must|need|require|only|essential)\b", c) and not re.search(
+                    r"\b(if possible|don'?t need|do not need|no need)\b", c
+                ):
+                    excluded = {1, 2, 3, 4} - {fl}
+                    req.forbidden_floors = sorted(set(req.forbidden_floors) | excluded)
+                    req.notes.append(f"Requires floor {fl}")
+                elif word == "ground" and "please" in c and "if possible" not in c:
                     req.step_free_required = True
                     req.notes.append("Ground floor required")
                 elif fl not in req.preferred_floors and fl not in req.forbidden_floors:
@@ -296,6 +308,7 @@ def allocate_arrivals(
     rooms: list[RoomState],
     *,
     future_bookings: Optional[list[BookingState]] = None,
+    excluded_by_booking: Optional[dict[str, set[int]]] = None,
     pending_assigned_rooms: Optional[set[int]] = None,
     notice_blocked_rooms: Optional[set[int]] = None,
 ) -> list[AllocationDecision]:
@@ -324,7 +337,8 @@ def allocate_arrivals(
         valid = [
             r
             for r in rooms
-            if is_room_valid_for_booking(
+            if r.room_number not in (excluded_by_booking or {}).get(b.booking_id, ())
+            and is_room_valid_for_booking(
                 r,
                 b,
                 notice_blocked_rooms=notice_blocked_rooms,
@@ -351,51 +365,57 @@ def allocate_arrivals(
         ),
     )
 
-    best_count = -1
-    best_cost = float("inf")
-    best_mapping: dict[str, RoomState] = {}
-
-    used_rooms: set[int] = set()
-    current_mapping: dict[str, RoomState] = {}
-
-    def backtrack(idx: int, count: int, cost: float) -> None:
-        nonlocal best_count, best_cost, best_mapping
-        remaining = len(ordered) - idx
-        if count + remaining < best_count:
-            return
-        if idx == len(ordered):
-            if count > best_count or (count == best_count and cost < best_cost):
-                best_count = count
-                best_cost = cost
-                best_mapping = dict(current_mapping)
-            return
-
-        b = ordered[idx]
-        valid_rooms = candidates_by_booking[b.booking_id]
-        # Try assigning a valid room
-        tried_any = False
-        for r in valid_rooms[:8]:  # bound branching factor while keeping optimal candidates
-            if r.room_number in used_rooms:
-                continue
-            tried_any = True
-            c = _room_assignment_cost(
-                r,
-                b,
-                future_step_free_demand=future_step_free,
-                future_double_demand=future_double,
-                future_family_demand=future_family,
+    # Each augmenting path seats one more guest. Reverse edges allow a
+    # previous placement to change when a constrained guest needs its room.
+    source, sink = "start", "end"
+    edges: dict[str, dict[str, int]] = {source: {}, sink: {}}
+    by_number = {r.room_number: r for r in rooms}
+    for number in sorted(by_number):
+        edges[f"room:{number}"] = {sink: 0}
+    deadlines = sorted({b.arrival_deadline or "9999" for b in ordered})
+    for b in ordered:
+        node = f"guest:{b.booking_id}"
+        # One deadline rank outweighs the full hotel's preference costs.
+        edges[source][node] = deadlines.index(b.arrival_deadline or "9999") * 10_000_000
+        edges[node] = {}
+        for room in candidates_by_booking[b.booking_id]:
+            cost = _room_assignment_cost(
+                room, b, future_step_free_demand=future_step_free,
+                future_double_demand=future_double, future_family_demand=future_family,
             )
-            used_rooms.add(r.room_number)
-            current_mapping[b.booking_id] = r
-            backtrack(idx + 1, count + 1, cost + c)
-            del current_mapping[b.booking_id]
-            used_rooms.remove(r.room_number)
+            edges[node][f"room:{room.room_number}"] = round(cost * 1000)
 
-        # Also allow skipping this booking if it cannot be seated or to allow others
-        if not tried_any or len(valid_rooms) > 0:
-            backtrack(idx + 1, count, cost)
+    while edges[source]:
+        # Bellman-Ford supports negative preference costs and reverse edges.
+        distance = {source: 0}
+        parent: dict[str, str] = {}
+        for _ in range(len(edges) - 1):
+            changed = False
+            for node, neighbours in edges.items():
+                if node not in distance or node == sink:
+                    continue
+                for target, cost in neighbours.items():
+                    candidate = distance[node] + cost
+                    if target != source and candidate < distance.get(target, float("inf")):
+                        distance[target] = candidate
+                        parent[target] = node
+                        changed = True
+            if not changed:
+                break
+        if sink not in parent:
+            break
+        node = sink
+        while node != source:
+            previous = parent[node]
+            edges[node][previous] = -edges[previous].pop(node)
+            node = previous
 
-    backtrack(0, 0, 0.0)
+    best_mapping = {
+        target.removeprefix("guest:"): room
+        for number, room in by_number.items()
+        for target in edges[f"room:{number}"]
+        if target.startswith("guest:")
+    }
 
     decisions: list[AllocationDecision] = []
     for b in sorted(arrivals, key=lambda x: x.booking_id):

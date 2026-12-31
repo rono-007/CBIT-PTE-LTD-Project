@@ -454,6 +454,16 @@ class HotelDatabase:
                 rn = int(item.get("room") or item.get("room_number") or 0)
                 if rn not in ALL_ROOMS:
                     continue
+                if not (
+                    ("occupied_by" in item or "occupied" in item)
+                    and ("clean" in item or "dirty" in item)
+                    and ("cleaner_inside" in item or "cleaner_active" in item)
+                ):
+                    conn.execute(
+                        "UPDATE rooms SET last_observed_at = NULL WHERE run_id = ? AND room_number = ?",
+                        (run_id, rn),
+                    )
+                    continue
                 occ_booking = (
                     item.get("occupied_by")
                     or item.get("booking_id")
@@ -468,7 +478,8 @@ class HotelDatabase:
                     1 if (item.get("cleaner_active") or item.get("cleaner_inside")) else 0
                 )
                 repair_active = (
-                    1 if (item.get("repair_active") or item.get("repair_inside")) else 0
+                    int(bool(item.get("repair_active") or item.get("repair_inside")))
+                    if "repair_active" in item or "repair_inside" in item else None
                 )
                 conn.execute(
                     """
@@ -476,7 +487,7 @@ class HotelDatabase:
                         occupied = ?,
                         dirty = ?,
                         cleaner_active = ?,
-                        repair_active = ?,
+                        repair_active = COALESCE(?, repair_active),
                         occupant_booking_id = ?,
                         last_observed_at = ?
                     WHERE run_id = ? AND room_number = ?
@@ -511,6 +522,19 @@ class HotelDatabase:
                 "UPDATE runs SET last_bookings_refresh_at = ?, updated_at = ? WHERE run_id = ?",
                 (hotel_time, _utc_now_iso(), run_id),
             )
+            # Replay field presence once per hourly report, including pre-upgrade runs.
+            protected: dict[str, set[str]] = {}
+            for row in conn.execute(
+                """SELECT payload_json FROM events WHERE run_id = ? AND event_type IN
+                   ('booking.created','booking.changed','booking.updated','guest.arrived')""",
+                (run_id,),
+            ):
+                event = json.loads(row["payload_json"])
+                data = event.get("payload") or event.get("data") or event
+                fields = protected.setdefault(str(data.get("booking_id")), set())
+                fields.update(data)
+                if isinstance(data.get("changes"), dict):
+                    fields.update(data["changes"])
             for item in bookings_payload:
                 bid = str(item.get("booking_id") or item.get("id") or "")
                 if not bid:
@@ -534,50 +558,24 @@ class HotelDatabase:
                     if existing["status"] in terminal_statuses:
                         continue
                     if existing["last_event_seq"] > 0:
-                        # Fill missing metadata; if placeholder came from guest.arrived ('Guest'), also fill room_type/step_free
-                        if existing["guest_name"] == "Guest":
-                            merged_comment = existing["comment"] or comment
-                            merged_sf = bool(existing["step_free"]) or step_free
-                            merged_parsed = parse_booking_comment(merged_comment, step_free_flag=merged_sf)
-                            conn.execute(
-                                """
-                                UPDATE bookings SET
-                                    guest_name = COALESCE(NULLIF(?, ''), guest_name),
-                                    room_type = ?,
-                                    step_free = ?,
-                                    comment = ?,
-                                    parsed_requirements_json = ?,
-                                    source_updated_at = ?
-                                WHERE run_id = ? AND booking_id = ?
-                                """,
-                                (
-                                    str(item.get("guest_name") or item.get("guest") or ""),
-                                    raw_type,
-                                    1 if merged_sf else 0,
-                                    merged_comment,
-                                    merged_parsed.model_dump_json(),
-                                    hotel_time,
-                                    run_id,
-                                    bid,
-                                ),
-                            )
-                        else:
-                            conn.execute(
-                                """
-                                UPDATE bookings SET
-                                    guest_name = COALESCE(NULLIF(?, ''), guest_name),
-                                    comment = CASE WHEN comment = '' THEN ? ELSE comment END,
-                                    source_updated_at = ?
-                                WHERE run_id = ? AND booking_id = ?
-                                """,
-                                (
-                                    str(item.get("guest_name") or item.get("guest") or ""),
-                                    comment,
-                                    hotel_time,
-                                    run_id,
-                                    bid,
-                                ),
-                            )
+                        fields = protected.get(bid, set())
+                        if "room_type" in fields or "room_type" not in item:
+                            raw_type = existing["room_type"]
+                        if "comment" in fields or not ("comment" in item or "notes" in item):
+                            comment = existing["comment"]
+                        if "step_free" in fields or "step_free" not in item:
+                            step_free = bool(existing["step_free"])
+                        parsed = parse_booking_comment(comment, step_free_flag=step_free)
+                        conn.execute(
+                            """UPDATE bookings SET guest_name = COALESCE(?, guest_name),
+                               room_type = ?, step_free = ?, comment = ?,
+                               parsed_requirements_json = ?, source_updated_at = ?,
+                               arrival_time = COALESCE(arrival_time, ?)
+                               WHERE run_id = ? AND booking_id = ?""",
+                            (item.get("guest_name") or item.get("guest"), raw_type,
+                             int(step_free), comment, parsed.model_dump_json(), hotel_time,
+                             item.get("arrival_time"), run_id, bid),
+                        )
                         continue
 
                 conn.execute(
@@ -690,6 +688,8 @@ class HotelDatabase:
         else:
             payload = ev
         t = ev_type.lower()
+        if t in ("booking.changed", "booking.updated") and isinstance(payload.get("changes"), dict):
+            payload = {**payload, **payload["changes"], "booking_id": payload.get("booking_id")}
 
         if t in ("day.started", "hotel.opened"):
             conn.execute("UPDATE runs SET day_started = 1 WHERE run_id = ?", (run_id,))
@@ -740,9 +740,10 @@ class HotelDatabase:
                     conn.execute(
                         """
                         UPDATE bookings SET
-                            status = CASE WHEN status = 'cancelled' THEN 'cancelled' ELSE 'waiting' END,
+                            status = CASE WHEN status IN ('cancelled','checked_out','checked_in','walked')
+                                          THEN status ELSE 'waiting' END,
                             arrival_time = COALESCE(arrival_time, ?),
-                            arrival_deadline = COALESCE(arrival_deadline, ?),
+                            arrival_deadline = ?,
                             step_free = ?,
                             comment = ?,
                             parsed_requirements_json = ?,
@@ -1016,6 +1017,13 @@ class HotelDatabase:
                     (run_id, rn_int),
                 )
                 conn.execute(
+                    """UPDATE action_intents SET status = 'confirmed'
+                       WHERE run_id = ? AND action_type = 'repair'
+                       AND status IN ('in_flight', 'uncertain')
+                       AND CAST(json_extract(payload_json, '$.room') AS INTEGER) = ?""",
+                    (run_id, rn_int),
+                )
+                conn.execute(
                     """
                     UPDATE repairs SET status = 'finished', finished_at = ?
                     WHERE run_id = ? AND room_number = ? AND status IN ('pending', 'dispatched', 'in_progress')
@@ -1142,6 +1150,16 @@ class HotelDatabase:
                     (f"Notice {nid}: {text[:80]}", release_at, run_id, rn),
                 )
 
+    def get_action_intent(self, run_id: str, intent_id: str) -> ActionIntent:
+        with self.readonly() as conn:
+            row = conn.execute(
+                "SELECT * FROM action_intents WHERE run_id = ? AND intent_id = ?",
+                (run_id, intent_id),
+            ).fetchone()
+        if row is None:
+            raise LookupError(f"Unknown action {intent_id} in run {run_id}")
+        return self._row_to_intent(row)
+
     def record_action_intent(
         self,
         *,
@@ -1248,6 +1266,16 @@ class HotelDatabase:
                 ),
             )
         return decision_id
+
+    def recover_unsent_actions(self, run_id: str) -> None:
+        # No POST can precede the durable in_flight transition. Replan from current facts.
+        with self.transaction() as conn:
+            conn.execute(
+                """UPDATE action_intents SET status = 'rejected',
+                   uncertainty_detail = 'Unsent at restart. Replanning from current state.'
+                   WHERE run_id = ? AND source = ? AND status = 'pending'""",
+                (run_id, ActionSource.AUTO.value),
+            )
 
     def get_pending_manual_intents(self, run_id: str) -> list[ActionIntent]:
         with self.readonly() as conn:

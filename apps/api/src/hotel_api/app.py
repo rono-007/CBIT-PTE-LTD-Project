@@ -285,7 +285,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 status_code=400,
                 detail="Policy violation: replies must never promise or approve a refund.",
             )
-        escalate = req.escalate or ("refund" in req.topics) or ("safety" in req.topics)
+        escalate = bool({"refund", "safety"}.intersection(req.topics))
 
         snap = db.get_dashboard_snapshot(cfg.run_id)
         msg = next((m for m in snap.messages if m.message_id == req.message_id), None)

@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Optional
 
 from hotel_core.allocator import is_room_valid_for_booking
+from hotel_core.clock import hotel_minutes_between
 from hotel_core.db import HotelDatabase
 from hotel_core.models import (
     ActionIntent,
@@ -41,10 +42,19 @@ class Dispatcher:
                 BookingStatus.CANCELLED,
                 BookingStatus.CHECKED_OUT,
                 BookingStatus.WALKED,
+                BookingStatus.NO_SHOW,
             ):
                 return False, f"Booking {bid} is in terminal status {booking.status.value}."
             if not room:
                 return False, f"Room {rn} does not exist."
+            if not room.last_observed_at:
+                return False, "Room availability has not been observed."
+            if booking.status == BookingStatus.WAITING and booking.arrival_deadline:
+                now = snap.hotel_time or intent.created_at_hotel
+                if now and hotel_minutes_between(now, booking.arrival_deadline) <= 0:
+                    return False, "Arrival window expired."
+            if booking.status == BookingStatus.CHECKED_IN and not intent.target_key.startswith("move:"):
+                return False, "A staying guest requires an explicit move."
             valid, reasons = is_room_valid_for_booking(room, booking)
             if not valid:
                 return False, f"Room {rn} failed pre-dispatch check: {', '.join(reasons)}."
@@ -75,24 +85,26 @@ class Dispatcher:
                     if isinstance(rooms_resp, dict)
                     else rooms_resp
                 )
-                if isinstance(rooms_payload, list):
-                    ht = (
-                        str(rooms_resp.get("hotel_time") or intent.created_at_hotel or "")
-                        if isinstance(rooms_resp, dict)
-                        else str(intent.created_at_hotel or "")
-                    )
-                    self.db.merge_rooms_snapshot(self.run_id, rooms_payload, ht)
-                    live_room = next(
-                        (r for r in self.db.get_dashboard_snapshot(self.run_id).rooms if r.room_number == rn),
-                        None,
-                    )
-                    if live_room:
-                        if live_room.occupied:
-                            return False, f"Refused to clean occupied room {rn}."
-                        if live_room.cleaner_active:
-                            return False, f"Room {rn} already has an active cleaner."
-            except Exception:
-                pass
+                if not isinstance(rooms_payload, list):
+                    return False, "Room refresh unavailable."
+                observed = next(
+                    (row for row in rooms_payload if int(row.get("room") or row.get("room_number") or 0) == rn),
+                    None,
+                )
+                if not observed or not ({"occupied_by", "occupied"} & observed.keys()):
+                    return False, "Occupancy unknown."
+                if not ({"cleaner_inside", "cleaner_active"} & observed.keys()):
+                    return False, "Cleaner status unknown."
+                ht = rooms_resp.get("hotel_time") if isinstance(rooms_resp, dict) else None
+                self.db.merge_rooms_snapshot(self.run_id, rooms_payload, ht or intent.created_at_hotel or "")
+                current = self.db.get_dashboard_snapshot(self.run_id)
+                live_room = next(r for r in current.rooms if r.room_number == rn)
+                if live_room.occupied or live_room.cleaner_active or not live_room.dirty:
+                    return False, "Room is occupied, already being cleaned or clean."
+                if sum(r.cleaner_active for r in current.rooms) >= 2:
+                    return False, "Both cleaners are busy."
+            except (UpstreamError, TypeError, ValueError, AttributeError):
+                return False, "Could not verify the room. Recheck before cleaning."
             return True, "ok"
 
         if intent.action_type == ActionType.REPAIR:
@@ -100,15 +112,29 @@ class Dispatcher:
             room = rooms_by_num.get(rn)
             if not room:
                 return False, f"Room {rn} does not exist."
-            if room.repair_active:
-                return False, f"Room {rn} already has an active repair."
+            if any(
+                action.action_type == ActionType.REPAIR
+                for action in self.db.get_uncertain_intents(self.run_id)
+            ):
+                return False, "Previous repair dispatch is unconfirmed."
+            if any(r.repair_active for r in snap.rooms) or any(
+                job.status in ("dispatched", "in_progress") for job in snap.repairs
+            ):
+                return False, "Technician is busy."
             return True, "ok"
 
         if intent.action_type == ActionType.REPLY:
             mid = str(intent.payload.get("message_id", ""))
             msg = next((m for m in snap.messages if m.message_id == mid), None)
-            if msg and msg.replied:
+            if msg is None:
+                return False, "Unknown message."
+            if msg.replied:
                 return False, f"Message {mid} already replied."
+            topics = set(intent.payload["topics"])
+            if not set(msg.topics).issubset(topics):
+                return False, "Missing required message topics."
+            if bool(topics & {"refund", "safety"}) != intent.payload["escalate"]:
+                return False, "Escalation does not match topics."
             return True, "ok"
 
         return False, f"Unknown action type {intent.action_type}"
@@ -159,12 +185,14 @@ class Dispatcher:
                 )
 
             hotel_time = resp.get("hotel_time") or intent.created_at_hotel
+            # Persist the effect first. A crash here leaves an in-flight intent
+            # for reconciliation instead of a confirmed but unrecorded reply.
+            self._apply_confirmed_side_effects(intent, hotel_time)
             self.db.update_action_intent(
                 intent.intent_id,
                 status=ActionStatus.CONFIRMED,
                 http_status=200,
             )
-            self._apply_confirmed_side_effects(intent, hotel_time)
             self.db.add_decision(
                 run_id=self.run_id,
                 hotel_time=hotel_time,
@@ -301,6 +329,11 @@ class Dispatcher:
         elif intent.action_type == ActionType.REPAIR:
             rn = int(intent.payload["room"])
             snap = self.db.get_dashboard_snapshot(self.run_id)
+            with self.db.transaction() as conn:
+                conn.execute(
+                    "UPDATE rooms SET repair_active = 1 WHERE run_id = ? AND room_number = ?",
+                    (self.run_id, rn),
+                )
             for rep in snap.repairs:
                 if rep.room_number == rn and rep.status == "pending":
                     self.db.mark_repair_dispatched(self.run_id, rep.repair_id, ht)
